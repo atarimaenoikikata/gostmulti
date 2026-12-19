@@ -1,0 +1,10 @@
+# Local reference checkout
+/gost-docs/
+
+# Local test server notes / credentials
+/_servers.txt
+
+# Generated output and scratch files
+/tmp/
+*.generated.yaml
+gost.yaml
