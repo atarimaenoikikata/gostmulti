@@ -127,6 +127,77 @@ docker run --rm -i \
   gostmulti gostmulti generate /dev/stdin < examples/routes.yml > gost.generated.yaml
 ```
 
+## Docker Compose
+
+Save the routes YAML above as `routes.yml` next to this `compose.yaml`:
+
+```yaml
+x-gostmulti: &gostmulti
+  build: .
+  image: gostmulti:local
+
+services:
+  generate:
+    <<: *gostmulti
+    env_file:
+      - .env
+    volumes:
+      - ./routes.yml:/work/routes.yml:ro
+      - gost-config:/config
+    command: ["gostmulti", "generate", "/work/routes.yml", "-o", "/config/gost.yaml"]
+
+  gost:
+    <<: *gostmulti
+    depends_on:
+      generate:
+        condition: service_completed_successfully
+    volumes:
+      - gost-config:/config:ro
+    command: ["gost", "-C", "/config/gost.yaml"]
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  gost-config:
+```
+
+Put the secrets referenced by `routes.yml` in `.env` (Compose reads it for
+interpolation, and `env_file` passes the values to the generator):
+
+```dotenv
+PROXY_PASSWORD=change-me
+```
+
+Start the stack:
+
+```sh
+docker compose up --build -d
+docker compose logs -f gost
+```
+
+The `generate` service exits after writing `/config/gost.yaml` to the shared
+`gost-config` volume. The `gost` service waits for it to finish successfully and
+then starts. After changing `routes.yml`, regenerate and restart GOST:
+
+```sh
+docker compose run --rm generate
+docker compose restart gost
+```
+
+Test both proxy protocols through the published port:
+
+```sh
+curl --proxy http://proxyuser:change-me@127.0.0.1:8080 https://example.com/
+curl --proxy socks5h://proxyuser:change-me@127.0.0.1:8080 https://example.com/
+```
+
+Adjust `ports` to match `listen`; in `split` mode publish both the HTTP and SOCKS
+ports. The BuildKit note above also applies to Compose: if `docker compose up
+--build` hits the cgroup/permission error, build the image first with
+`DOCKER_BUILDKIT=0 docker build -t gostmulti:local .` and then run
+`docker compose up -d` without `--build`.
+
 ## Input reference
 
 Top-level keys:

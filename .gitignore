@@ -3,6 +3,7 @@
 
 # Local test server notes / credentials
 /_servers.txt
+/.env
 
 # Generated output and scratch files
 /tmp/
