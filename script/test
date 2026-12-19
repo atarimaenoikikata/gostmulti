@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run the test suite inside a disposable container built from the project image.
+# Tests are copied in with `docker cp` so no host bind mount is required.
+set -eu
+
+IMAGE="${IMAGE:-gostmulti:local}"
+NAME="gostmulti-test-$$"
+
+cleanup() {
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+docker create --name "$NAME" "$IMAGE" sleep infinity >/dev/null
+docker cp test "$NAME:/app/test"
+docker start "$NAME" >/dev/null
+docker exec "$NAME" ruby -Ilib:test -e '
+  Dir["test/**/*_test.rb"].sort.each { |file| require File.expand_path(file) }
+'

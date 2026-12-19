@@ -1,0 +1,8 @@
+.git
+.gitignore
+gost-docs
+_servers.txt
+test
+tmp
+*.generated.yaml
+gost.yaml

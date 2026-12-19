@@ -1,0 +1,33 @@
+version: 1
+listen:
+  mode: auto
+  address: "0.0.0.0:8080"
+  auth:
+    username: proxyuser
+    password: ${PROXY_PASSWORD}
+upstreams:
+  us-a:
+    type: socks5
+    address: 10.0.0.11:1080
+    username: ${US_A_USER}
+    password: ${US_A_PASSWORD}
+  us-b:
+    type: https
+    address: proxy.example:443
+    server_name: proxy.example
+routes:
+  us-a:
+    domains:
+      - example.com
+    hosts:
+      - api.example.com
+  us-b:
+    domains:
+      - example.org
+  reject:
+    domains:
+      - ads.example.net
+  direct:
+    hosts:
+      - localhost
+default: us-a
