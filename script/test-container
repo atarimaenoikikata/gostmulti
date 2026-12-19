@@ -1,0 +1,457 @@
+#!/bin/sh
+# Container-level tests for the supervised s6-overlay runtime.
+# Files are copied into containers with `docker cp` so no host bind mounts are
+# needed. All traffic stays on loopback inside the test containers.
+set -eu
+
+IMAGE="${IMAGE:-gostmulti:local}"
+NAME="gostmulti-container-test-$$"
+BAD_NAME="gostmulti-container-test-bad-$$"
+TMP="$(mktemp -d)"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(dirname -- "$SCRIPT_DIR")
+
+cleanup() {
+  docker rm -f "$NAME" "$BAD_NAME" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+pass() {
+  echo "PASS: $*"
+}
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+wait_for() {
+  desc=$1
+  shift
+  i=0
+  last=""
+  while [ "$i" -lt 100 ]; do
+    if last=$("$@" 2>&1); then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  echo "FAIL: timed out waiting for $desc: $last" >&2
+  return 1
+}
+
+wait_for_log() {
+  container=$1
+  pattern=$2
+  i=0
+  while [ "$i" -lt 100 ]; do
+    if docker logs "$container" 2>&1 | grep -Fq -- "$pattern"; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  echo "FAIL: timed out waiting for log message: $pattern" >&2
+  return 1
+}
+
+gost_pid() {
+  docker exec "$1" /command/s6-svstat /run/service/gost 2>/dev/null |
+    sed -n 's/.*up (pid \([0-9][0-9]*\).*/\1/p'
+}
+
+wait_gost_pid() {
+  container=$1
+  i=0
+  while [ "$i" -lt 100 ]; do
+    pid=$(gost_pid "$container" || true)
+    if [ -n "$pid" ]; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  echo "FAIL: timed out waiting for gost service to start" >&2
+  return 1
+}
+
+wait_new_gost_pid() {
+  container=$1
+  old_pid=$2
+  i=0
+  while [ "$i" -lt 150 ]; do
+    pid=$(gost_pid "$container" || true)
+    if [ -n "$pid" ] && [ "$pid" != "$old_pid" ]; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  echo "FAIL: timed out waiting for gost to restart" >&2
+  return 1
+}
+
+config_hash() {
+  docker exec "$1" ruby -rdigest -e \
+    'puts Digest::SHA256.file(ARGV[0]).hexdigest' /run/gostmulti/gost.yaml
+}
+
+cat >"$TMP/initial-routes.yml" <<'EOF'
+version: 1
+listen:
+  mode: auto
+  address: "0.0.0.0:18080"
+upstreams: {}
+default: reject
+EOF
+
+cat >"$TMP/valid-routes.yml" <<'EOF'
+version: 1
+listen:
+  mode: auto
+  address: "0.0.0.0:18080"
+upstreams: {}
+routes:
+  direct:
+    domains:
+      - marker.test
+default: reject
+EOF
+
+cat >"$TMP/invalid-routes.yml" <<'EOF'
+version: 1
+listen:
+  mode: auto
+  address: "0.0.0.0:18080"
+upstreams: {}
+routes:
+  direct:
+    domains:
+      - marker.test
+EOF
+
+cat >"$TMP/http_server.rb" <<'EOF'
+require "socket"
+
+server = TCPServer.new("127.0.0.1", 9000)
+loop do
+  client = server.accept
+  begin
+    while (line = client.gets)
+      break if line == "\r\n" || line == "\n"
+    end
+    body = "GOSTMULTI-MARKER-OK"
+    client.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" \
+                 "Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+  rescue StandardError
+    # Keep serving other requests.
+  ensure
+    client.close rescue nil
+  end
+end
+EOF
+
+cat >"$TMP/probe.rb" <<'EOF'
+require "socket"
+require "timeout"
+
+BODY = "GOSTMULTI-MARKER-OK"
+
+def read_all(sock, timeout)
+  data = +""
+  Timeout.timeout(timeout) do
+    begin
+      loop { data << sock.readpartial(4096) }
+    rescue EOFError, Errno::ECONNRESET
+      # Connection closed by peer.
+    end
+  end
+  data
+end
+
+def http_via_proxy(host, port, timeout)
+  sock = Socket.tcp("127.0.0.1", 18080, connect_timeout: timeout)
+  sock.write("GET http://#{host}:#{port}/ HTTP/1.1\r\n" \
+             "Host: #{host}:#{port}\r\nConnection: close\r\n\r\n")
+  [sock, read_all(sock, timeout)]
+end
+
+def socks5_via_proxy(host, port, timeout)
+  sock = Socket.tcp("127.0.0.1", 18080, connect_timeout: timeout)
+  sock.write("\x05\x01\x00".b)
+  greeting = Timeout.timeout(timeout) { sock.read(2) }
+  raise "unexpected greeting #{greeting.inspect}" unless greeting == "\x05\x00".b
+
+  host_b = host.b
+  request = "\x05\x01\x00\x03".b + [host_b.bytesize].pack("C") +
+            host_b + [port].pack("n")
+  sock.write(request)
+  header = Timeout.timeout(timeout) { sock.read(4) }
+  raise "unexpected socks5 reply #{header.inspect}" unless header && header.bytesize == 4
+  unless header.getbyte(0) == 5 && header.getbyte(1) == 0
+    raise "socks5 connect failed with code #{header.getbyte(1)}"
+  end
+
+  case header.getbyte(3)
+  when 1
+    Timeout.timeout(timeout) { sock.read(4 + 2) }
+  when 3
+    len = Timeout.timeout(timeout) { sock.read(1) }
+    raise "short socks5 reply" unless len
+    Timeout.timeout(timeout) { sock.read(len.getbyte(0) + 2) }
+  when 4
+    Timeout.timeout(timeout) { sock.read(16 + 2) }
+  else
+    raise "unknown socks5 address type #{header.getbyte(3)}"
+  end
+
+  sock.write("GET / HTTP/1.1\r\nHost: #{host}:#{port}\r\n" \
+             "Connection: close\r\n\r\n")
+  [sock, read_all(sock, timeout)]
+end
+
+mode = ARGV.shift
+case mode
+when "connect"
+  port = Integer(ARGV.shift || "18080")
+  sock = Socket.tcp("127.0.0.1", port, connect_timeout: 2)
+  sock.close
+  exit 0
+when "http", "socks5"
+  host = ARGV.shift || "marker.test"
+  port = Integer(ARGV.shift || "9000")
+  expect = ARGV.shift || "ok"
+  sock = nil
+  begin
+    sock, data =
+      if mode == "http"
+        http_via_proxy(host, port, 4)
+      else
+        socks5_via_proxy(host, port, 4)
+      end
+    ok = data.start_with?("HTTP/1.1 200", "HTTP/1.0 200") &&
+         data.include?(BODY)
+    if expect == "ok"
+      if ok
+        puts "OK #{mode} #{host}:#{port}"
+        exit 0
+      end
+      puts "UNEXPECTED #{mode} #{host}:#{port}: #{data.inspect}"
+      exit 1
+    else
+      if ok
+        puts "UNEXPECTED #{mode} #{host}:#{port} allowed: #{data.inspect}"
+        exit 1
+      end
+      puts "REJECTED #{mode} #{host}:#{port}: #{data.inspect}"
+      exit 0
+    end
+  rescue StandardError => e
+    if expect == "ok"
+      puts "ERROR #{mode} #{host}:#{port}: #{e.class}: #{e.message}"
+      exit 1
+    end
+    puts "REJECTED #{mode} #{host}:#{port}: #{e.class}: #{e.message}"
+    exit 0
+  ensure
+    sock.close rescue nil if sock
+  end
+else
+  abort "usage: probe.rb connect [port] | http|socks5 host port ok|reject"
+end
+EOF
+
+# One-off entrypoint commands bypass s6.
+if out=$(docker run --rm "$IMAGE" gostmulti version 2>&1); then
+  case "$out" in
+    *gostmulti*) ;;
+    *) fail "gostmulti version output unexpected: $out" ;;
+  esac
+  case "$out" in
+    *s6-rc*) fail "gostmulti version unexpectedly started s6: $out" ;;
+  esac
+  pass "one-off entrypoint: gostmulti version"
+else
+  fail "one-off entrypoint: gostmulti version failed: $out"
+fi
+
+if out=$(docker run --rm "$IMAGE" gost -V 2>&1); then
+  case "$out" in
+    *gost*) ;;
+    *) fail "gost -V output unexpected: $out" ;;
+  esac
+  case "$out" in
+    *s6-rc*) fail "gost -V unexpectedly started s6: $out" ;;
+  esac
+  pass "one-off entrypoint: gost -V"
+else
+  fail "one-off entrypoint: gost -V failed: $out"
+fi
+
+# Start the supervised container with initial default-reject routes.
+docker create --name "$NAME" "$IMAGE" >/dev/null
+docker cp "$TMP/initial-routes.yml" "$NAME:/etc/gostmulti/routes.yml"
+docker cp "$TMP/http_server.rb" "$NAME:/tmp/http_server.rb"
+docker cp "$TMP/probe.rb" "$NAME:/tmp/probe.rb"
+docker start "$NAME" >/dev/null
+
+pid1=$(docker inspect -f '{{.State.Pid}}' "$NAME")
+gost_pid=$(wait_gost_pid "$NAME")
+wait_for "gost proxy listener" \
+  docker exec "$NAME" ruby /tmp/probe.rb connect 18080 ||
+  exit 1
+pass "s6 started gost (pid $gost_pid, container pid $pid1)"
+
+docker exec "$NAME" sh -c 'echo "127.0.0.1 marker.test" >> /etc/hosts'
+docker exec -d "$NAME" ruby /tmp/http_server.rb
+wait_for "marker HTTP server" \
+  docker exec "$NAME" ruby /tmp/probe.rb connect 9000 ||
+  exit 1
+pass "local marker HTTP server is ready"
+
+if docker exec "$NAME" ruby /tmp/probe.rb http marker.test 9000 reject >/dev/null; then
+  pass "unmatched domain is rejected via HTTP default: reject"
+else
+  fail "unmatched domain was not rejected via HTTP"
+fi
+
+if docker exec "$NAME" ruby /tmp/probe.rb socks5 marker.test 9000 reject >/dev/null; then
+  pass "unmatched domain is rejected via SOCKS5 default: reject"
+else
+  fail "unmatched domain was not rejected via SOCKS5"
+fi
+
+# Valid reload: route marker.test directly.
+config_before=$(config_hash "$NAME")
+docker cp "$TMP/valid-routes.yml" "$NAME:/etc/gostmulti/routes.yml"
+docker kill -s USR1 "$NAME" >/dev/null
+wait_for_log "$NAME" "config regenerated; sent SIGHUP to gost" || exit 1
+pass "SIGUSR1 regenerated config and signaled gost"
+
+wait_for "HTTP proxy to route marker.test after reload" \
+  docker exec "$NAME" ruby /tmp/probe.rb http marker.test 9000 ok ||
+  exit 1
+pass "HTTP proxy routes marker.test after reload"
+
+wait_for "SOCKS5 proxy to route marker.test after reload" \
+  docker exec "$NAME" ruby /tmp/probe.rb socks5 marker.test 9000 ok ||
+  exit 1
+pass "SOCKS5 proxy routes marker.test after reload"
+
+[ "$(gost_pid "$NAME")" = "$gost_pid" ] ||
+  fail "gost restarted during config reload"
+pass "gost process survived reload (pid $gost_pid)"
+
+[ "$(docker inspect -f '{{.State.Pid}}' "$NAME")" = "$pid1" ] ||
+  fail "container PID 1 changed during config reload"
+pass "container PID 1 unchanged across reload"
+
+config_after=$(config_hash "$NAME")
+[ "$config_after" != "$config_before" ] ||
+  fail "generated config did not change after valid reload"
+docker exec "$NAME" grep -Fq "marker" /run/gostmulti/gost.yaml ||
+  fail "generated config does not contain marker.test route"
+pass "generated config updated with marker.test route"
+
+# Invalid reload: old config must remain active and gost must keep serving.
+hash_before_invalid=$(config_hash "$NAME")
+pid_before_invalid=$(gost_pid "$NAME")
+docker cp "$TMP/invalid-routes.yml" "$NAME:/etc/gostmulti/routes.yml"
+docker kill -s USR1 "$NAME" >/dev/null
+wait_for_log "$NAME" "keeping the current config" || exit 1
+pass "invalid routes logged and kept the current config"
+
+hash_after_invalid=$(config_hash "$NAME")
+[ "$hash_after_invalid" = "$hash_before_invalid" ] ||
+  fail "invalid reload changed the active config"
+pass "active config hash unchanged after invalid reload"
+
+[ "$(gost_pid "$NAME")" = "$pid_before_invalid" ] ||
+  fail "gost restarted after invalid reload"
+pass "gost process unchanged after invalid reload"
+
+if docker exec "$NAME" ruby /tmp/probe.rb http marker.test 9000 ok >/dev/null; then
+  pass "HTTP proxy still serves old route after invalid reload"
+else
+  fail "HTTP proxy stopped serving after invalid reload"
+fi
+
+# Supervision: s6 must restart gost if it is killed.
+old_pid=$(gost_pid "$NAME")
+docker exec "$NAME" kill -9 "$old_pid"
+new_pid=$(wait_new_gost_pid "$NAME" "$old_pid")
+pass "s6 restarted gost after kill -9 (pid $old_pid -> $new_pid)"
+
+wait_for "HTTP proxy after gost restart" \
+  docker exec "$NAME" ruby /tmp/probe.rb http marker.test 9000 ok ||
+  exit 1
+pass "HTTP proxy serves route after gost restart"
+
+[ "$(docker inspect -f '{{.State.Pid}}' "$NAME")" = "$pid1" ] ||
+  fail "container PID 1 changed after gost restart"
+pass "container PID 1 unchanged after gost restart"
+
+# Graceful stop.
+stop_rc=0
+docker stop -t 10 "$NAME" >/dev/null || stop_rc=$?
+[ "$stop_rc" -eq 0 ] || fail "docker stop returned $stop_rc"
+exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
+[ "$exit_code" -eq 0 ] || fail "container exited with $exit_code after docker stop"
+docker logs "$NAME" 2>&1 | grep -Fq "shutting down" ||
+  fail "logs missing 'shutting down' after docker stop"
+pass "docker stop was graceful (exit 0, logged shutting down)"
+
+running=$(docker ps --filter "name=^/${NAME}$" --format '{{.Names}}')
+[ -z "$running" ] || fail "main container still running after stop"
+pass "main test container is no longer running"
+
+# Initial invalid routes must make the container exit nonzero.
+docker create --name "$BAD_NAME" "$IMAGE" >/dev/null
+docker cp "$TMP/invalid-routes.yml" "$BAD_NAME:/etc/gostmulti/routes.yml"
+bad_rc=0
+bad_out=$(docker start -a "$BAD_NAME" 2>&1) || bad_rc=$?
+[ "$bad_rc" -ne 0 ] ||
+  fail "container with invalid initial routes exited 0"
+case "$bad_out" in
+  *"default is required"*) ;;
+  *) fail "invalid startup output missing generator error: $bad_out" ;;
+esac
+bad_exit=$(docker inspect -f '{{.State.ExitCode}}' "$BAD_NAME")
+[ "$bad_exit" -ne 0 ] ||
+  fail "invalid startup container state exit code is 0"
+pass "invalid initial routes exit nonzero (rc=$bad_rc)"
+
+# Validate the README Compose example when available.
+if [ -f "$ROOT/README.md" ] && docker compose version >/dev/null 2>&1; then
+  awk '
+    /^## Docker Compose/ { in_section=1; next }
+    in_section && /^```yaml/ { in_block=1; next }
+    in_block && /^```/ { exit }
+    in_block { print }
+  ' "$ROOT/README.md" >"$TMP/compose.yaml"
+  if [ -s "$TMP/compose.yaml" ]; then
+    printf 'PROXY_PASSWORD=test-password\n' >"$TMP/.env"
+    cat >"$TMP/routes.yml" <<'EOF'
+version: 1
+upstreams: {}
+default: reject
+EOF
+    if docker compose -f "$TMP/compose.yaml" config >/dev/null 2>"$TMP/compose.err"; then
+      pass "README Compose example validates with docker compose config"
+    else
+      fail "README Compose example failed validation: $(cat "$TMP/compose.err")"
+    fi
+  else
+    echo "SKIP: could not extract Compose example from README"
+  fi
+else
+  echo "SKIP: README or docker compose unavailable"
+fi
+
+echo "All container tests passed."
