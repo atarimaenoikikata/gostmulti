@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+CONFIG="${GOSTMULTI_CONFIG:-/run/gostmulti/gost.yaml}"
+exec gost -C "$CONFIG"

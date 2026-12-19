@@ -11,7 +11,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-docker create --name "$NAME" "$IMAGE" sleep infinity >/dev/null
+docker create --name "$NAME" --entrypoint sleep "$IMAGE" infinity >/dev/null
 docker cp test "$NAME:/app/test"
 docker start "$NAME" >/dev/null
 docker exec "$NAME" ruby -Ilib:test -e '
