@@ -5,8 +5,8 @@ YAML file. It exposes one HTTP + SOCKS proxy endpoint and routes each connection
 to one of several upstream proxies based on the requested domain name.
 
 The repository also contains a `Dockerfile` that builds GOST from source and
-packages it together with the Ruby generator. The generator itself uses only the
-Ruby standard library.
+packages it together with the Ruby generator and an [s6-overlay](https://github.com/just-containers/s6-overlay)
+supervisor. The generator itself uses only the Ruby standard library.
 
 ## How it works
 
@@ -34,23 +34,26 @@ conflicts between different targets are rejected by the generator.
 ## Build
 
 ```sh
-docker build -t gostmulti .
+docker build -t gostmulti:local .
 ```
 
 If the Docker daemon is remote or reached through a forwarded socket and BuildKit
 fails with a cgroup/permission error, retry with the legacy builder:
-`DOCKER_BUILDKIT=0 docker build -t gostmulti .`
+`DOCKER_BUILDKIT=0 docker build -t gostmulti:local .`
 
 The image contains:
 
 - `/usr/local/bin/gost` — GOST `v3.3.3` (override with `--build-arg GOST_VERSION=...`)
 - `/usr/local/bin/gostmulti` — the generator
+- s6-overlay (`v3.2.3.2`, override with `--build-arg S6_OVERLAY_VERSION=...`) and
+  the container entrypoint, initial generator service, and reload controller
 
-Both commands can be run from the same image:
+The `gost` and `gostmulti` commands can be run directly from the same image.
+Passing a command as arguments bypasses the supervisor:
 
 ```sh
-docker run --rm gostmulti gost -V
-docker run --rm gostmulti gostmulti --help
+docker run --rm gostmulti:local gost -V
+docker run --rm gostmulti:local gostmulti --help
 ```
 
 ## Usage
@@ -94,21 +97,21 @@ default: fallback
 Generate a GOST configuration:
 
 ```sh
-docker run --rm -v "$PWD":/work -w /work gostmulti \
+docker run --rm -v "$PWD":/work -w /work gostmulti:local \
   gostmulti generate examples/routes.yml -o gost.generated.yaml
 ```
 
 Validate without writing a file:
 
 ```sh
-docker run --rm -v "$PWD":/work -w /work gostmulti \
+docker run --rm -v "$PWD":/work -w /work gostmulti:local \
   gostmulti generate examples/routes.yml --check
 ```
 
 Run GOST with the generated file:
 
 ```sh
-docker run --rm -v "$PWD":/work -w /work -p 8080:8080 gostmulti \
+docker run --rm -v "$PWD":/work -w /work -p 8080:8080 gostmulti:local \
   gost -C /work/gost.generated.yaml
 ```
 
@@ -124,72 +127,101 @@ piping the input and capturing stdout:
 ```sh
 docker run --rm -i \
   -e PROXY_PASSWORD -e US_A_USER -e US_A_PASSWORD \
-  gostmulti gostmulti generate /dev/stdin < examples/routes.yml > gost.generated.yaml
+  gostmulti:local gostmulti generate /dev/stdin < examples/routes.yml > gost.generated.yaml
 ```
+
+## Supervised container
+
+With no command arguments, the image starts an s6-overlay supervised stack:
+
+1. An s6 one-shot service runs `gostmulti generate` and writes the active config
+   to `/run/gostmulti/gost.yaml` (mode `0600`).
+2. s6 starts GOST with that config and restarts GOST if it exits.
+3. A small reload controller waits for `SIGUSR1`.
+
+Mount the routes file at `/etc/gostmulti/routes.yml` and pass the environment
+variables referenced by it:
+
+```sh
+docker run -d --name gostmulti \
+  --env-file .env \
+  -v "$PWD/routes.yml:/etc/gostmulti/routes.yml:ro" \
+  -p 8080:8080 \
+  gostmulti:local
+```
+
+The routes file and environment are only read by the generator; the generated
+config is runtime state inside the container and does not need a volume.
+
+After editing `routes.yml`, ask the container to regenerate and reload:
+
+```sh
+docker kill -s USR1 gostmulti
+docker logs -f gostmulti
+```
+
+Use `SIGUSR1`, not `SIGHUP`: s6-overlay is PID 1 and forwards `SIGUSR1` to the
+reload controller. On `SIGUSR1`, the reload controller runs the generator again,
+atomically replaces
+`/run/gostmulti/gost.yaml`, and sends `SIGHUP` to GOST. If the edited routes file
+is invalid, the generator error is logged, the previous config stays in place,
+and GOST continues serving the old routes. Changes to environment variables in
+`.env` require recreating the container; `SIGUSR1` only regenerates from the
+container's existing environment.
+
+`SIGTERM` and `SIGINT` trigger an orderly s6 shutdown, which stops GOST
+gracefully.
 
 ## Docker Compose
 
 Save the routes YAML above as `routes.yml` next to this `compose.yaml`:
 
 ```yaml
-x-gostmulti: &gostmulti
-  build: .
-  image: gostmulti:local
-
 services:
-  generate:
-    <<: *gostmulti
+  gostmulti:
+    build: .
+    image: gostmulti:local
     env_file:
       - .env
     volumes:
-      - ./routes.yml:/work/routes.yml:ro
-      - gost-config:/config
-    command: ["gostmulti", "generate", "/work/routes.yml", "-o", "/config/gost.yaml"]
-
-  gost:
-    <<: *gostmulti
-    depends_on:
-      generate:
-        condition: service_completed_successfully
-    volumes:
-      - gost-config:/config:ro
-    command: ["gost", "-C", "/config/gost.yaml"]
+      - ./routes.yml:/etc/gostmulti/routes.yml:ro
     ports:
       - "8080:8080"
     restart: unless-stopped
-
-volumes:
-  gost-config:
 ```
 
 Put the secrets referenced by `routes.yml` in `.env` (Compose reads it for
 interpolation, and `env_file` passes the values to the generator):
 
 ```dotenv
-PROXY_PASSWORD=change-me
+PROXY_PASSWORD=proxy-password
 ```
 
-Start the stack:
+Start the container:
 
 ```sh
 docker compose up --build -d
-docker compose logs -f gost
+docker compose logs -f gostmulti
 ```
 
-The `generate` service exits after writing `/config/gost.yaml` to the shared
-`gost-config` volume. The `gost` service waits for it to finish successfully and
-then starts. After changing `routes.yml`, regenerate and restart GOST:
+After changing `routes.yml`, regenerate the config and reload GOST in the same
+container:
 
 ```sh
-docker compose run --rm generate
-docker compose restart gost
+docker compose kill -s USR1 gostmulti
+docker compose logs -f gostmulti
 ```
+
+If the new routes are invalid, the old config remains active. Restarting or
+recreating the container re-runs the generator from scratch. After changing
+`.env`, run `docker compose up -d` to recreate the container with the new
+environment.
 
 Test both proxy protocols through the published port:
 
 ```sh
-curl --proxy http://proxyuser:change-me@127.0.0.1:8080 https://example.com/
-curl --proxy socks5h://proxyuser:change-me@127.0.0.1:8080 https://example.com/
+curl --proxy http://proxyuser:proxy-password@127.0.0.1:8080 https://example.com/
+curl --proxy socks5h://proxyuser:proxy-password@127.0.0.1:8080 https://example.com/
 ```
 
 Adjust `ports` to match `listen`; in `split` mode publish both the HTTP and SOCKS
@@ -296,3 +328,10 @@ IMAGE=gostmulti:local sh script/test
 
 Integration tests use the `gost` binary from the image and local fake upstream
 proxies; they do not contact external servers.
+
+Run the container lifecycle tests (startup, `SIGUSR1` reload, invalid reload,
+gost supervision, and graceful shutdown) with:
+
+```sh
+IMAGE=gostmulti:local sh script/test-container
+```
