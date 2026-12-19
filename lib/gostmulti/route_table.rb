@@ -81,7 +81,7 @@ module Gostmulti
 
           regex = build_regex(kind, chunk)
           matcher = {
-            rule: "HostRegexp(\"#{regex}\")",
+            rule: "HostRegexp(\"#{escape_for_dsl(regex)}\")",
             priority: priority
           }
 
@@ -106,6 +106,14 @@ module Gostmulti
       else
         "^(?:#{alternatives})\\.?$"
       end
+    end
+
+    # GOST parses the argument of HostRegexp("...") as a Go-style quoted
+    # string, so backslashes in the regex must be escaped for the DSL. The
+    # validated hostname alphabet cannot contain quotes or backslashes, so
+    # doubling the backslashes introduced by regex escaping is sufficient.
+    def escape_for_dsl(regex)
+      regex.gsub("\\") { "\\\\" }
     end
 
     def get(hash, key)
