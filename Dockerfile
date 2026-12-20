@@ -1,17 +1,9 @@
 # syntax=docker/dockerfile:1
 
-ARG GOST_VERSION=v3.3.3
+ARG GOST_VERSION=3.3.3
 ARG S6_OVERLAY_VERSION=3.2.3.2
 
-FROM golang:1.26-alpine AS gost-build
-
-ARG GOST_VERSION
-RUN apk add --no-cache git \
-    && git clone --depth 1 --branch "${GOST_VERSION}" https://github.com/go-gost/gost.git /src
-
-WORKDIR /src
-
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gost ./cmd/gost
+FROM gogost/gost:${GOST_VERSION} AS gost
 
 FROM ruby:3.4-alpine
 
@@ -42,7 +34,7 @@ RUN apk add --no-cache xz \
        done; \
        sed -i 's/ -- "\$pid"/ "\$pid"/' /package/admin/s6-overlay/etc/s6-linux-init/skel/CMDSIG
 
-COPY --from=gost-build /out/gost /usr/local/bin/gost
+COPY --from=gost /bin/gost /usr/local/bin/gost
 
 WORKDIR /app
 

@@ -4,9 +4,10 @@
 YAML file. It exposes one HTTP + SOCKS proxy endpoint and routes each connection
 to one of several upstream proxies based on the requested domain name.
 
-The repository also contains a `Dockerfile` that builds GOST from source and
-packages it together with the Ruby generator and an [s6-overlay](https://github.com/just-containers/s6-overlay)
-supervisor. The generator itself uses only the Ruby standard library.
+The repository also contains a `Dockerfile` that takes the GOST binary from the
+official `gogost/gost` image and packages it together with the Ruby generator
+and an [s6-overlay](https://github.com/just-containers/s6-overlay) supervisor.
+The generator itself uses only the Ruby standard library.
 
 ## How it works
 
@@ -43,7 +44,7 @@ fails with a cgroup/permission error, retry with the legacy builder:
 
 The image contains:
 
-- `/usr/local/bin/gost` — GOST `v3.3.3` (override with `--build-arg GOST_VERSION=...`)
+- `/usr/local/bin/gost` — GOST `3.3.3` from `gogost/gost` (override with `--build-arg GOST_VERSION=...`)
 - `/usr/local/bin/gostmulti` — the generator
 - s6-overlay (`v3.2.3.2`, override with `--build-arg S6_OVERLAY_VERSION=...`) and
   the container entrypoint, initial generator service, and reload controller
