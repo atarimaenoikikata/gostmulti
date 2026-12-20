@@ -61,6 +61,12 @@ class CliTest < GostmultiTestCase
       assert_includes out, "--stdout"
       assert_equal "", err
     end
+
+    code, out, err = cli_run(["route", "--help"])
+    assert_equal 0, code
+    assert_includes out, "Usage: gostmulti route INPUT HOST"
+    assert_includes out, "without sending a request"
+    assert_equal "", err
   end
 
   def test_generate_writes_to_stdout_by_default_and_with_stdout_flag
@@ -156,6 +162,55 @@ class CliTest < GostmultiTestCase
     end
   end
 
+  def test_route_prints_target_and_rule_without_writing
+    Dir.mktmpdir do |dir|
+      input = write_input(dir)
+
+      code, out, err = cli_run(["route", input, "api.example.com"])
+      assert_equal 0, code
+      assert_equal "api.example.com -> up (host api.example.com, priority 7)\n", out
+      assert_equal "", err
+
+      code, out, err = cli_run(["route", input, "www.example.com"])
+      assert_equal 0, code
+      assert_equal "www.example.com -> up (domain example.com, priority 4)\n", out
+      assert_equal "", err
+
+      code, out, err = cli_run(["route", input, "unmatched.example"])
+      assert_equal 0, code
+      assert_equal "unmatched.example -> up (default, priority 0)\n", out
+      assert_equal "", err
+
+      code, out, err = cli_run(["route", input, "API.EXAMPLE.COM."])
+      assert_equal 0, code
+      assert_equal "api.example.com -> up (host api.example.com, priority 7)\n", out
+      assert_equal "", err
+
+      code, out, err = cli_run(["route", input, "127.0.0.1"])
+      assert_equal 0, code
+      assert_equal "127.0.0.1 -> up (default, priority 0)\n", out
+      assert_equal "", err
+
+      assert_equal ["routes.yml"], Dir.children(dir)
+    end
+  end
+
+  def test_route_errors_for_bad_host_and_config
+    Dir.mktmpdir do |dir|
+      input = write_input(dir)
+
+      code, out, err = cli_run(["route", input, "http://example.com"])
+      assert_equal 1, code
+      assert_equal "", out
+      assert_match(/\Aerror: invalid hostname: /, err)
+
+      code, out, err = cli_run(["route", File.join(dir, "missing.yml"), "example.com"])
+      assert_equal 1, code
+      assert_equal "", out
+      assert_match(/\Aerror: cannot read /, err)
+    end
+  end
+
   def test_usage_errors_exit_2
     Dir.mktmpdir do |dir|
       input = write_input(dir)
@@ -169,7 +224,11 @@ class CliTest < GostmultiTestCase
         [["generate", input, "extra"], /generate accepts only one INPUT file/],
         [["generate", input, "-o", output, "--stdout"], /cannot be used together/],
         [["generate", input, "--check", "-o", output], /cannot be used together/],
-        [["generate", input, "--bogus"], /invalid option/]
+        [["generate", input, "--bogus"], /invalid option/],
+        [["route"], /route requires an INPUT file and HOST/],
+        [["route", input], /route requires an INPUT file and HOST/],
+        [["route", input, "example.com", "extra"], /route accepts only an INPUT file and HOST/],
+        [["route", input, "--bogus"], /invalid option/]
       ]
 
       cases.each do |argv, pattern|

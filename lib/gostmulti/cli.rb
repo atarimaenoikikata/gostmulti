@@ -11,10 +11,11 @@ module Gostmulti
 
       Commands:
         generate INPUT [options]   Generate GOST config from INPUT
+        route INPUT HOST           Show which target HOST would use
         version                    Print version
         --help                     Show this help
 
-      Run 'gostmulti generate --help' for generate options.
+      Run 'gostmulti generate --help' or 'gostmulti route --help' for options.
     TEXT
 
     GENERATE_USAGE = <<~TEXT
@@ -24,6 +25,15 @@ module Gostmulti
         -o, --output FILE   Write config atomically to FILE (mode 0600)
             --check         Validate only and print statistics
             --stdout        Write config to stdout (default)
+        -h, --help          Show this help
+    TEXT
+
+    ROUTE_USAGE = <<~TEXT
+      Usage: gostmulti route INPUT HOST
+
+      Print which configured target HOST would use, without sending a request.
+
+      Options:
         -h, --help          Show this help
     TEXT
 
@@ -44,6 +54,8 @@ module Gostmulti
         end
       when "generate"
         run_generate(args, stdout: stdout, stderr: stderr, env: env)
+      when "route"
+        run_route(args, stdout: stdout, stderr: stderr, env: env)
       when nil
         usage_error(stderr, "missing command")
       else
@@ -120,6 +132,42 @@ module Gostmulti
         stdout.write(yaml)
       end
 
+      0
+    end
+
+    def self.run_route(args, stdout:, stderr:, env:)
+      options = { help: false }
+
+      parser = OptionParser.new do |opts|
+        opts.banner = ROUTE_USAGE
+        opts.on("-h", "--help", "Show this help") do
+          options[:help] = true
+        end
+      end
+
+      positional = begin
+        parser.parse(args)
+      rescue OptionParser::ParseError => e
+        return usage_error(stderr, e.message)
+      end
+
+      if options[:help]
+        stdout.puts parser
+        return 0
+      end
+
+      if positional.length < 2
+        return usage_error(stderr, "route requires an INPUT file and HOST")
+      end
+
+      if positional.length > 2
+        return usage_error(stderr, "route accepts only an INPUT file and HOST")
+      end
+
+      input, host = positional
+      config = Config.load_file(input, env: env)
+      result = RouteLookup.new(config.to_h).lookup(host)
+      stdout.puts result
       0
     end
 

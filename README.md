@@ -130,6 +130,32 @@ docker run --rm -i \
   gostmulti:local gostmulti generate /dev/stdin < examples/routes.yml > gost.generated.yaml
 ```
 
+## Check routing
+
+Use `route` to see which target a hostname would use without making a network
+request or changing any files:
+
+```sh
+gostmulti route routes.yml api.example.com
+# api.example.com -> moscow (host api.example.com, priority 7)
+
+gostmulti route routes.yml www.example.com
+# www.example.com -> moscow (domain example.com, priority 4)
+
+gostmulti route routes.yml unknown.example
+# unknown.example -> fallback (default, priority 0)
+```
+
+The lookup uses the same normalization and precedence as the generated GOST
+configuration: exact `hosts` beat `domains`, a longer domain suffix beats a
+shorter one, and unmatched names use `default`. Hostnames are matched
+case-insensitively with an optional trailing dot. IP literals use `default`
+because route rules match hostnames only; invalid hostnames are reported as
+errors.
+
+The command only reads the routes file and environment; it does not contact any
+upstream or listener.
+
 ## Supervised container
 
 With no command arguments, the image starts an s6-overlay supervised stack:
@@ -168,6 +194,13 @@ is invalid, the generator error is logged, the previous config stays in place,
 and GOST continues serving the old routes. Changes to environment variables in
 `.env` require recreating the container; `SIGUSR1` only regenerates from the
 container's existing environment.
+
+To check routing against the mounted file without sending a request or reloading:
+
+```sh
+docker exec gostmulti \
+  gostmulti route /etc/gostmulti/routes.yml api.example.com
+```
 
 `SIGTERM` and `SIGINT` trigger an orderly s6 shutdown, which stops GOST
 gracefully.
@@ -210,6 +243,21 @@ container:
 ```sh
 docker compose kill -s USR1 gostmulti
 docker compose logs -f gostmulti
+```
+
+To check where a hostname would go before reloading, without touching the
+running proxy:
+
+```sh
+docker compose run --rm gostmulti \
+  gostmulti route /etc/gostmulti/routes.yml api.example.com
+```
+
+Or query from the running container:
+
+```sh
+docker compose exec gostmulti \
+  gostmulti route /etc/gostmulti/routes.yml api.example.com
 ```
 
 If the new routes are invalid, the old config remains active. Restarting or
